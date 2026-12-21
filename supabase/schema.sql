@@ -53,16 +53,34 @@ CREATE TABLE habit_logs (
   UNIQUE(habit_id, completed_date)
 );
 
+-- Wallets (BRI, BNI cash accounts; RDP tracks stocks and mutual funds separately)
+CREATE TABLE wallets (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  code TEXT NOT NULL,
+  name TEXT NOT NULL,
+  opening_balance BIGINT NOT NULL DEFAULT 0,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  UNIQUE (user_id, code)
+);
+
 -- Finance Transactions
 CREATE TABLE transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID REFERENCES profiles(id) ON DELETE CASCADE NOT NULL,
-  type TEXT CHECK (type IN ('income', 'expense')) NOT NULL,
+  type TEXT CHECK (type IN ('income', 'expense', 'transfer')) NOT NULL,
   amount BIGINT NOT NULL,
   category TEXT NOT NULL,
   description TEXT,
   date DATE DEFAULT CURRENT_DATE,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  account_id UUID REFERENCES wallets(id) ON DELETE SET NULL,
+  to_account_id UUID REFERENCES wallets(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  CONSTRAINT transactions_transfer_accounts_check CHECK (
+    type <> 'transfer'
+    OR (account_id IS NOT NULL AND to_account_id IS NOT NULL AND account_id <> to_account_id)
+  )
 );
 
 -- Planner Events
@@ -120,6 +138,7 @@ ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE reminders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE habits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE habit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE wallets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE wishlists ENABLE ROW LEVEL SECURITY;
@@ -146,6 +165,10 @@ CREATE POLICY "Users manage own habit_logs" ON habit_logs
   FOR ALL
   USING (habit_id IN (SELECT id FROM habits WHERE user_id = auth.uid()))
   WITH CHECK (habit_id IN (SELECT id FROM habits WHERE user_id = auth.uid()));
+
+CREATE POLICY "Users manage own wallets" ON wallets
+  FOR ALL USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
 
 CREATE POLICY "Users manage own transactions" ON transactions
   FOR ALL USING (auth.uid() = user_id)

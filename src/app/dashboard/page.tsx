@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
 import {
   CheckSquare,
@@ -25,7 +25,17 @@ import { Select } from '@/components/ui/Select'
 import { Button } from '@/components/ui/Button'
 import { format, startOfDay, endOfDay } from 'date-fns'
 import { Card } from '@/components/ui/Card'
-import { fetchAllTransactions, formatRupiah, type Transaction } from '@/lib/finance'
+import { WalletSummary } from '@/components/finance/WalletSummary'
+import { TransactionModal } from '@/components/finance/TransactionModal'
+import {
+  computeWalletSummary,
+  fetchAllTransactions,
+  fetchWallets,
+  filterRegularCashflowTransactions,
+  formatRupiah,
+  type Transaction,
+  type Wallet as WalletAccount,
+} from '@/lib/finance'
 
 export default function DashboardPage() {
   const router = useRouter()
@@ -40,11 +50,12 @@ export default function DashboardPage() {
   const [stats, setStats] = useState({
     activeTasks: 0,
     perdinCount: 0,
-    balance: 0,
     eventsToday: 0
   })
 
   const [transactions, setTransactions] = useState<Transaction[]>([])
+  const [wallets, setWallets] = useState<WalletAccount[]>([])
+  const [walletSchemaReady, setWalletSchemaReady] = useState(true)
 
   // To-do list (active tasks)
   const [activeTasks, setActiveTasks] = useState<any[]>([])
@@ -57,30 +68,14 @@ export default function DashboardPage() {
 
   // Form states
   const [taskForm, setTaskForm] = useState({ title: '', priority: 'medium', dueDate: '' })
-  const [txForm, setTxForm] = useState({ type: 'expense', amount: '', category: 'Makanan', description: '' })
   const [eventForm, setEventForm] = useState({ title: '', date: '', startTime: '09:00', endTime: '10:00', type: 'work' })
   const defaultPerdinForm = { title: '', sppd_number: '', destination: '', purpose: '', start_date: '', end_date: '', transportation: 'Mobil Dinas', allowance_amount: '', notes: '' }
   const [perdinForm, setPerdinForm] = useState(defaultPerdinForm)
 
-  // Transaction category options
-  const txCategories = {
-    income: [
-      { value: 'Gaji', label: 'Gaji' },
-      { value: 'Freelance', label: 'Freelance' },
-      { value: 'Investasi', label: 'Investasi' },
-      { value: 'Lainnya', label: 'Lainnya' }
-    ],
-    expense: [
-      { value: 'Makanan', label: 'Makanan' },
-      { value: 'Minuman', label: 'Minuman' },
-      { value: 'Bensin', label: 'Bensin' },
-      { value: 'Belanja', label: 'Belanja' },
-      { value: 'Online', label: 'Online' },
-      { value: 'Tagihan', label: 'Tagihan' },
-      { value: 'Hiburan', label: 'Hiburan' },
-      { value: 'Lainnya', label: 'Lainnya' }
-    ]
-  }
+  const walletSummary = useMemo(
+    () => computeWalletSummary(wallets, transactions),
+    [wallets, transactions]
+  )
 
   // Fetch Dashboard core data
   const fetchDashboardData = useCallback(async (userId: string) => {
@@ -128,13 +123,14 @@ export default function DashboardPage() {
         .limit(8)
       setActiveTasks(tasksData || [])
 
-      // 4. Fetch all historical transactions across PostgREST pages
-      const allTransactions = await fetchAllTransactions(supabase, userId)
+      // 4. Fetch all historical transactions and wallets
+      const [allTransactions, walletRes] = await Promise.all([
+        fetchAllTransactions(supabase, userId),
+        fetchWallets(supabase, userId),
+      ])
       setTransactions(allTransactions)
-
-      const totalIncome = allTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-      const totalExpense = allTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-      const balance = totalIncome - totalExpense
+      setWallets(walletRes.wallets)
+      setWalletSchemaReady(walletRes.schemaReady)
 
       // 5. Fetch events today
       const startOfToday = startOfDay(new Date()).toISOString()
@@ -149,7 +145,6 @@ export default function DashboardPage() {
       setStats({
         activeTasks: activeTasksCount || 0,
         perdinCount,
-        balance,
         eventsToday: eventsTodayCount || 0
       })
 
@@ -201,26 +196,6 @@ export default function DashboardPage() {
       fetchDashboardData(user.id)
     } catch (err) {
       alert('Gagal membuat tugas. Silakan coba lagi.')
-    }
-  }
-
-  const handleCreateTransaction = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!user) return
-    try {
-      const { error } = await supabase.from('transactions').insert({
-        user_id: user.id,
-        type: txForm.type,
-        amount: Number(txForm.amount),
-        category: txForm.category,
-        description: txForm.description || null
-      })
-      if (error) throw error
-      setIsTxModalOpen(false)
-      setTxForm({ type: 'expense', amount: '', category: 'Makanan', description: '' })
-      fetchDashboardData(user.id)
-    } catch (err) {
-      alert('Gagal menyimpan transaksi. Pastikan nominal dan kategori terisi.')
     }
   }
 
@@ -372,9 +347,13 @@ export default function DashboardPage() {
             />
 
             <StatsCard
-              title="Saldo Finansial"
-              value={formatRupiah(stats.balance)}
-              subtext="Total sisa kas Anda"
+              title="Total Aset Dompet"
+              value={formatRupiah(walletSummary.totalAssets)}
+              subtext={
+                walletSchemaReady && wallets.length > 0
+                  ? `${wallets.map(w => w.name).join(' + ')} · Investasi terpisah`
+                  : 'Total sisa kas Anda'
+              }
               icon={<Wallet size={20} />}
               variant="success"
               onQuickAction={() => setIsTxModalOpen(true)}
@@ -399,6 +378,13 @@ export default function DashboardPage() {
               quickActionLabel="Catat Perdin"
             />
           </div>
+
+          {/* Multi-Account Wallet Asset Summary */}
+          <WalletSummary
+            summary={walletSummary}
+            schemaReady={walletSchemaReady}
+            detailHref="/dashboard/finance"
+          />
 
           {/* Calendar + To-Do List */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -458,7 +444,7 @@ export default function DashboardPage() {
 
           {/* Arus Kas section */}
           <div className="grid grid-cols-1 gap-6">
-            <MiniFinanceChart transactions={transactions} />
+            <MiniFinanceChart transactions={filterRegularCashflowTransactions(transactions, wallets)} />
           </div>
         </>
       )}
@@ -498,49 +484,19 @@ export default function DashboardPage() {
 
 
       {/* ================================================
-          3. MODAL CATAT KEUANGAN (Transaction Modal)
+          3. MODAL CATAT KEUANGAN / TRANSFER (Shared Transaction Modal)
           ================================================ */}
-      <Modal isOpen={isTxModalOpen} onClose={() => setIsTxModalOpen(false)} title="Catat Transaksi Baru">
-        <form onSubmit={handleCreateTransaction} className="flex flex-col gap-4 text-left">
-          <Select
-            label="Jenis Transaksi"
-            options={[
-              { value: 'expense', label: 'Pengeluaran (Expense)' },
-              { value: 'income', label: 'Pemasukan (Income)' }
-            ]}
-            value={txForm.type}
-            onChange={(e) => {
-              const newType = e.target.value
-              setTxForm({
-                ...txForm,
-                type: newType,
-                category: newType === 'income' ? 'Gaji' : 'Makanan'
-              })
-            }}
-          />
-          <Input
-            label="Nominal Rupiah (Rp)"
-            type="number"
-            value={txForm.amount}
-            onChange={(e) => setTxForm({ ...txForm, amount: e.target.value })}
-            placeholder="Masukkan angka tanpa titik/koma"
-            required
-          />
-          <Select
-            label="Kategori"
-            options={txForm.type === 'income' ? txCategories.income : txCategories.expense}
-            value={txForm.category}
-            onChange={(e) => setTxForm({ ...txForm, category: e.target.value })}
-          />
-          <Input
-            label="Deskripsi / Catatan"
-            value={txForm.description}
-            onChange={(e) => setTxForm({ ...txForm, description: e.target.value })}
-            placeholder="Contoh: Warung makan siang, Gaji Bulanan"
-          />
-          <Button type="submit" className="w-full mt-2 cursor-pointer">Simpan Transaksi</Button>
-        </form>
-      </Modal>
+      <TransactionModal
+        isOpen={isTxModalOpen}
+        onClose={() => setIsTxModalOpen(false)}
+        onSaved={() => {
+          if (user) fetchDashboardData(user.id)
+        }}
+        supabase={supabase}
+        userId={user?.id ?? null}
+        wallets={wallets}
+        schemaReady={walletSchemaReady}
+      />
 
       {/* ================================================
           4. MODAL AGENDA BARU (Event Modal)

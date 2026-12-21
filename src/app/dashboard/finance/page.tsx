@@ -8,28 +8,36 @@ import { Select } from '@/components/ui/Select'
 import { Button } from '@/components/ui/Button'
 import { Modal } from '@/components/ui/Modal'
 import { DateRangeFilter } from '@/components/finance/DateRangeFilter'
+import { WalletSummary } from '@/components/finance/WalletSummary'
+import { TransactionModal } from '@/components/finance/TransactionModal'
 import {
   type DateRange,
   type DateRangePreset,
   type Transaction,
+  type TransactionType,
+  type Wallet,
+  TRANSFER_CATEGORY,
+  TX_CATEGORIES,
   buildCashflowChartData,
+  computeWalletSummary,
   fetchAllTransactions,
+  fetchWallets,
+  filterRegularCashflowTransactions,
+  filterTransactionsByAccount,
   filterTransactionsByRange,
   formatCompactRupiah,
   formatRupiah,
   getDateRangeLabel,
   resolveDateRange,
+  updateWalletOpeningBalance,
 } from '@/lib/finance'
 import {
   Plus,
   Trash2,
-  TrendingUp,
-  TrendingDown,
   DollarSign,
-  Filter,
-  FolderPlus,
   ArrowUpRight,
   ArrowDownLeft,
+  ArrowLeftRight,
   PieChart as PieIcon,
   RotateCcw
 } from 'lucide-react'
@@ -56,58 +64,43 @@ export default function FinancePage() {
 
   // Data states
   const [transactions, setTransactions] = useState<Transaction[]>([])
+  const [wallets, setWallets] = useState<Wallet[]>([])
+  const [walletSchemaReady, setWalletSchemaReady] = useState(true)
 
   // Filter states
-  const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all')
+  const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
+  const [accountFilter, setAccountFilter] = useState<string>('all')
   const [rangePreset, setRangePreset] = useState<DateRangePreset>('all')
   const [customRange, setCustomRange] = useState<DateRange>({ start: '', end: '' })
 
   // Modals
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isOpeningModalOpen, setIsOpeningModalOpen] = useState(false)
+  const [openingDrafts, setOpeningDrafts] = useState<Record<string, string>>({})
+  const [openingSaving, setOpeningSaving] = useState(false)
+  const [openingError, setOpeningError] = useState<string | null>(null)
   const [isResetModalOpen, setIsResetModalOpen] = useState(false)
   const [resetConfirmText, setResetConfirmText] = useState('')
   const [resetLoading, setResetLoading] = useState(false)
-  const [form, setForm] = useState({
-    type: 'expense',
-    amount: '',
-    category: 'Makanan',
-    description: '',
-    date: format(new Date(), 'yyyy-MM-dd')
-  })
-
-  // Categories helper lists
-  const txCategories = {
-    income: [
-      { value: 'Gaji', label: 'Gaji' },
-      { value: 'Freelance', label: 'Freelance' },
-      { value: 'Investasi', label: 'Investasi' },
-      { value: 'Lainnya', label: 'Lainnya' }
-    ],
-    expense: [
-      { value: 'Makanan', label: 'Makanan' },
-      { value: 'Minuman', label: 'Minuman' },
-      { value: 'Bensin', label: 'Bensin' },
-      { value: 'Belanja', label: 'Belanja' },
-      { value: 'Online', label: 'Online' },
-      { value: 'Tagihan', label: 'Tagihan' },
-      { value: 'Hiburan', label: 'Hiburan' },
-      { value: 'Lainnya', label: 'Lainnya' }
-    ]
-  }
 
   // Soft minimalist colors for spending charts
   const COLORS = ['#6c63ff', '#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899']
 
-  const fetchTransactions = useCallback(async (userId: string) => {
+  const fetchFinanceData = useCallback(async (userId: string) => {
     try {
       setLoading(true)
       setFetchError(null)
-      const data = await fetchAllTransactions(supabase, userId)
-      setTransactions(data)
+      const [txData, walletRes] = await Promise.all([
+        fetchAllTransactions(supabase, userId),
+        fetchWallets(supabase, userId),
+      ])
+      setTransactions(txData)
+      setWallets(walletRes.wallets)
+      setWalletSchemaReady(walletRes.schemaReady)
     } catch (err) {
       const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
-      console.warn('Failed to fetch transactions:', msg || err)
+      console.warn('Failed to fetch finance data:', msg || err)
       setFetchError('Gagal terhubung ke Supabase. Data historis Anda tetap aman — silakan coba lagi.')
     } finally {
       setLoading(false)
@@ -121,7 +114,7 @@ export default function FinancePage() {
         if (error) throw error
         if (user) {
           setUser(user)
-          await fetchTransactions(user.id)
+          await fetchFinanceData(user.id)
         } else {
           setLoading(false)
         }
@@ -133,32 +126,46 @@ export default function FinancePage() {
       }
     }
     init()
-  }, [supabase, fetchTransactions])
+  }, [supabase, fetchFinanceData])
 
-  const handleCreateTransaction = async (e: React.FormEvent) => {
+  const openOpeningBalanceModal = () => {
+    const drafts: Record<string, string> = {}
+    wallets.forEach((w) => {
+      drafts[w.id] = String(Number(w.opening_balance) || 0)
+    })
+    setOpeningDrafts(drafts)
+    setOpeningError(null)
+    setIsOpeningModalOpen(true)
+  }
+
+  const handleSaveOpeningBalances = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!user) return
+    setOpeningError(null)
+
+    const parsed: { id: string; value: number }[] = []
+    for (const w of wallets) {
+      const raw = openingDrafts[w.id] ?? '0'
+      const num = Number(raw)
+      if (!Number.isFinite(num)) {
+        setOpeningError(`Saldo awal untuk ${w.name} harus berupa angka yang valid.`)
+        return
+      }
+      parsed.push({ id: w.id, value: Math.round(num) })
+    }
+
     try {
-      const { error } = await supabase.from('transactions').insert({
-        user_id: user.id,
-        type: form.type,
-        amount: Number(form.amount),
-        category: form.category,
-        description: form.description || null,
-        date: form.date
-      })
-      if (error) throw error
-      setIsModalOpen(false)
-      setForm({
-        type: 'expense',
-        amount: '',
-        category: 'Makanan',
-        description: '',
-        date: format(new Date(), 'yyyy-MM-dd')
-      })
-      fetchTransactions(user.id)
+      setOpeningSaving(true)
+      for (const item of parsed) {
+        await updateWalletOpeningBalance(supabase, user.id, item.id, item.value)
+      }
+      setIsOpeningModalOpen(false)
+      await fetchFinanceData(user.id)
     } catch (err) {
-      alert('Gagal mencatat transaksi. Silakan coba lagi.')
+      const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
+      setOpeningError(msg || 'Gagal menyimpan saldo awal. Silakan coba lagi.')
+    } finally {
+      setOpeningSaving(false)
     }
   }
 
@@ -169,8 +176,8 @@ export default function FinancePage() {
       setTransactions(prev => prev.filter(t => t.id !== txId))
       const { error } = await supabase.from('transactions').delete().eq('id', txId)
       if (error) throw error
-      fetchTransactions(user.id)
-    } catch (err) {
+      fetchFinanceData(user.id)
+    } catch {
       alert('Gagal menghapus transaksi')
     }
   }
@@ -194,7 +201,18 @@ export default function FinancePage() {
     }
   }
 
-  // --- DATE RANGE & STATS CALCULATIONS ---
+  // --- WALLETS, DATE RANGE & STATS CALCULATIONS ---
+  const walletMap = useMemo(() => {
+    const map = new Map<string, Wallet>()
+    wallets.forEach((w) => map.set(w.id, w))
+    return map
+  }, [wallets])
+
+  const walletSummary = useMemo(
+    () => computeWalletSummary(wallets, transactions),
+    [wallets, transactions]
+  )
+
   const activeRange = useMemo(
     () => resolveDateRange(rangePreset, customRange),
     [rangePreset, customRange]
@@ -207,37 +225,49 @@ export default function FinancePage() {
     () => filterTransactionsByRange(transactions, activeRange, rangePreset),
     [transactions, activeRange, rangePreset]
   )
+  const scopedTransactions = useMemo(
+    () => filterTransactionsByAccount(rangeTransactions, accountFilter),
+    [rangeTransactions, accountFilter]
+  )
+  const regularCashflowTransactions = useMemo(
+    () => filterRegularCashflowTransactions(scopedTransactions, wallets),
+    [scopedTransactions, wallets]
+  )
+  const accountAllTransactions = useMemo(
+    () => filterTransactionsByAccount(transactions, accountFilter),
+    [transactions, accountFilter]
+  )
+  const selectedWalletName =
+    accountFilter === 'all'
+      ? null
+      : accountFilter === 'unassigned'
+      ? 'Tanpa Akun'
+      : walletMap.get(accountFilter)?.name ?? null
 
-  // Net cash balance always reflects ALL historical transactions stored in Supabase
-  const netBalance = useMemo(() => {
-    const allIncome = transactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-    const allExpense = transactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-    return allIncome - allExpense
-  }, [transactions])
-
-  // Period income & expense follow the active date range
+  // Regular cashflow excludes internal transfers and RDP investment activity.
   const incomeTotal = useMemo(
-    () => rangeTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0),
-    [rangeTransactions]
+    () => regularCashflowTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0),
+    [regularCashflowTransactions]
   )
   const expenseTotal = useMemo(
-    () => rangeTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0),
-    [rangeTransactions]
+    () => regularCashflowTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0),
+    [regularCashflowTransactions]
   )
+  const periodNet = incomeTotal - expenseTotal
 
   // Filtered transactions list
   const filteredTransactions = useMemo(() => {
-    return rangeTransactions.filter(t => {
+    return scopedTransactions.filter(t => {
       const isMatch = typeFilter === 'all' || t.type === typeFilter
       const isCatMatch = categoryFilter === 'all' || t.category === categoryFilter
       return isMatch && isCatMatch
     })
-  }, [rangeTransactions, typeFilter, categoryFilter])
+  }, [scopedTransactions, typeFilter, categoryFilter])
 
-  // Category breakdown for Pie Chart
+  // Category breakdown for Pie Chart (expenses only — transfers excluded)
   const categoryBreakdown = useMemo(() => {
     const categoryTotals: { [key: string]: number } = {}
-    rangeTransactions.forEach(tx => {
+    regularCashflowTransactions.forEach(tx => {
       if (tx.type !== 'expense') return
       categoryTotals[tx.category] = (categoryTotals[tx.category] || 0) + Number(tx.amount)
     })
@@ -245,12 +275,12 @@ export default function FinancePage() {
       name: catName,
       value: categoryTotals[catName]
     }))
-  }, [rangeTransactions])
+  }, [regularCashflowTransactions])
 
-  // Cashflow Chart Data (daily / weekly / monthly buckets covering the selected range)
+  // Cashflow Chart Data (daily / weekly / monthly buckets — transfers excluded)
   const chartData = useMemo(
-    () => buildCashflowChartData(transactions, activeRange, rangePreset),
-    [transactions, activeRange, rangePreset]
+    () => buildCashflowChartData(filterRegularCashflowTransactions(accountAllTransactions, wallets), activeRange, rangePreset),
+    [accountAllTransactions, wallets, activeRange, rangePreset]
   )
 
   return (
@@ -287,7 +317,7 @@ export default function FinancePage() {
             className="cursor-pointer border-red-200 text-brand-danger hover:bg-red-100/60 shrink-0 self-start sm:self-auto"
             onClick={() => {
               if (user) {
-                fetchTransactions(user.id)
+                fetchFinanceData(user.id)
               } else {
                 window.location.reload()
               }
@@ -304,6 +334,15 @@ export default function FinancePage() {
         </div>
       ) : (
         <>
+          {/* Multi-Account Wallet Summary (BRI, BNI, RDP) */}
+          <WalletSummary
+            summary={walletSummary}
+            schemaReady={walletSchemaReady}
+            selectedAccountId={accountFilter}
+            onSelectAccount={(next) => setAccountFilter(next)}
+            onEditOpeningBalances={openOpeningBalanceModal}
+          />
+
           {/* Date Range Filter Bar */}
           <Card className="p-4 border-brand-border bg-white flex flex-col md:flex-row md:items-center justify-between gap-3">
             <DateRangeFilter
@@ -313,19 +352,22 @@ export default function FinancePage() {
               onCustomRangeChange={setCustomRange}
             />
             <span className="text-[11px] text-brand-muted text-left md:text-right shrink-0">
-              Menampilkan <strong className="text-brand-primary">{rangeTransactions.length}</strong> dari{' '}
+              Menampilkan <strong className="text-brand-primary">{scopedTransactions.length}</strong> dari{' '}
               <strong className="text-brand-primary">{transactions.length}</strong> transaksi tersimpan
+              {selectedWalletName ? ` · Akun: ${selectedWalletName}` : ''}
             </span>
           </Card>
 
-          {/* Summary Cards */}
+          {/* Summary Cards (Income & Expense exclude internal transfers) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            {/* Balance Net */}
+            {/* Period Net Cashflow */}
             <Card className="p-6 border-brand-border bg-white flex items-center justify-between hover:shadow-xs transition-shadow">
               <div className="flex flex-col text-left">
-                <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Sisa Saldo Kas</span>
-                <span className="text-2xl font-bold text-brand-primary mt-1">{formatRupiah(netBalance)}</span>
-                <span className="text-[10px] text-brand-muted mt-1">Saldo keseluruhan</span>
+                <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Arus Kas Bersih</span>
+                <span className={`text-2xl font-bold mt-1 ${periodNet < 0 ? 'text-brand-danger' : 'text-brand-primary'}`}>
+                  {formatRupiah(periodNet)}
+                </span>
+                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel} · Tanpa transfer & investasi RDP</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-500">
                 <DollarSign size={18} />
@@ -337,7 +379,7 @@ export default function FinancePage() {
               <div className="flex flex-col text-left">
                 <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Total Pemasukan</span>
                 <span className="text-xl font-bold text-brand-success mt-1">{formatRupiah(incomeTotal)}</span>
-                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel}</span>
+                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel} · Tanpa transfer & investasi RDP</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-brand-success">
                 <ArrowDownLeft size={18} />
@@ -349,7 +391,7 @@ export default function FinancePage() {
               <div className="flex flex-col text-left">
                 <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Total Pengeluaran</span>
                 <span className="text-xl font-bold text-brand-danger mt-1">{formatRupiah(expenseTotal)}</span>
-                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel}</span>
+                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel} · Tanpa transfer & investasi RDP</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-100 flex items-center justify-center text-brand-danger">
                 <ArrowUpRight size={18} />
@@ -369,26 +411,42 @@ export default function FinancePage() {
                   </h3>
 
                   {/* Filter tools bar */}
-                  <div className="flex items-center gap-2 self-start">
+                  <div className="flex flex-wrap items-center gap-2 self-start">
+                    {walletSchemaReady && wallets.length > 0 && (
+                      <Select
+                        value={accountFilter}
+                        onChange={(e) => setAccountFilter(e.target.value)}
+                        options={[
+                          { value: 'all', label: 'Semua Akun' },
+                          ...wallets.map(w => ({ value: w.id, label: w.name })),
+                          ...(walletSummary.unassignedCount > 0
+                            ? [{ value: 'unassigned', label: 'Tanpa Akun' }]
+                            : [])
+                        ]}
+                        className="py-1 px-3 text-xs w-[125px]"
+                      />
+                    )}
                     <Select
                       value={typeFilter}
-                      onChange={(e: any) => setTypeFilter(e.target.value)}
+                      onChange={(e) => setTypeFilter(e.target.value as 'all' | TransactionType)}
                       options={[
                         { value: 'all', label: 'Semua Transaksi' },
                         { value: 'income', label: 'Pemasukan' },
-                        { value: 'expense', label: 'Pengeluaran' }
+                        { value: 'expense', label: 'Pengeluaran' },
+                        { value: 'transfer', label: 'Transfer Internal' }
                       ]}
-                      className="py-1 px-3 text-xs w-[140px]"
+                      className="py-1 px-3 text-xs w-[145px]"
                     />
                     <Select
                       value={categoryFilter}
-                      onChange={(e: any) => setCategoryFilter(e.target.value)}
+                      onChange={(e) => setCategoryFilter(e.target.value)}
                       options={[
                         { value: 'all', label: 'Semua Kategori' },
-                        ...txCategories.income.map(i => ({ value: i.value, label: i.label })),
-                        ...txCategories.expense.map(e => ({ value: e.value, label: e.label }))
+                        ...TX_CATEGORIES.income.map(i => ({ value: i.value, label: i.label })),
+                        ...TX_CATEGORIES.expense.map(e => ({ value: e.value, label: e.label })),
+                        { value: TRANSFER_CATEGORY, label: TRANSFER_CATEGORY }
                       ]}
-                      className="py-1 px-3 text-xs w-[140px]"
+                      className="py-1 px-3 text-xs w-[145px]"
                     />
                   </div>
                 </div>
@@ -446,45 +504,92 @@ export default function FinancePage() {
                             </div>
                             {/* Transaction items for this date */}
                             <div className="flex flex-col gap-2">
-                              {dayItems.map((t: any) => (
-                                <div
-                                  key={t.id}
-                                  className="flex items-center justify-between p-4 rounded-xl border border-brand-border hover:bg-neutral-50/40 transition-colors text-left"
-                                >
-                                  <div className="flex items-center gap-3.5 min-w-0">
-                                    {/* Indicator badge */}
-                                    <div className={`p-2.5 rounded-xl border shrink-0
-                                    ${t.type === 'income' ? 'bg-emerald-50 border-emerald-100 text-brand-success' : 'bg-red-50 border-red-100 text-brand-danger'}
-                                  `}>
-                                      {t.type === 'income' ? <ArrowDownLeft size={16} /> : <ArrowUpRight size={16} />}
+                              {dayItems.map((t) => {
+                                const isTransfer = t.type === 'transfer'
+                                const isIncome = t.type === 'income'
+                                const fromName = t.account_id ? walletMap.get(t.account_id)?.name : undefined
+                                const toName = t.to_account_id ? walletMap.get(t.to_account_id)?.name : undefined
+                                const accountBadge = isTransfer
+                                  ? `${fromName ?? '?'} → ${toName ?? '?'}`
+                                  : walletSchemaReady
+                                  ? fromName ?? 'Tanpa Akun'
+                                  : null
+
+                                const amountPrefix = isTransfer
+                                  ? accountFilter === t.to_account_id
+                                    ? '+'
+                                    : accountFilter === t.account_id
+                                    ? '-'
+                                    : '⇄'
+                                  : isIncome
+                                  ? '+'
+                                  : '-'
+
+                                const amountClass = isTransfer
+                                  ? accountFilter === t.to_account_id
+                                    ? 'text-brand-success'
+                                    : accountFilter === t.account_id
+                                    ? 'text-brand-danger'
+                                    : 'text-indigo-600'
+                                  : isIncome
+                                  ? 'text-brand-success'
+                                  : 'text-brand-danger'
+
+                                return (
+                                  <div
+                                    key={t.id}
+                                    className="flex items-center justify-between p-4 rounded-xl border border-brand-border hover:bg-neutral-50/40 transition-colors text-left"
+                                  >
+                                    <div className="flex items-center gap-3.5 min-w-0">
+                                      {/* Indicator badge */}
+                                      <div className={`p-2.5 rounded-xl border shrink-0
+                                        ${isTransfer
+                                          ? 'bg-indigo-50 border-indigo-100 text-indigo-600'
+                                          : isIncome
+                                          ? 'bg-emerald-50 border-emerald-100 text-brand-success'
+                                          : 'bg-red-50 border-red-100 text-brand-danger'}
+                                      `}>
+                                        {isTransfer ? (
+                                          <ArrowLeftRight size={16} />
+                                        ) : isIncome ? (
+                                          <ArrowDownLeft size={16} />
+                                        ) : (
+                                          <ArrowUpRight size={16} />
+                                        )}
+                                      </div>
+
+                                      <div className="min-w-0">
+                                        <h4 className="text-sm font-semibold text-brand-primary truncate">
+                                          {t.description || t.category}
+                                        </h4>
+                                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                          <span className="text-xs text-brand-muted">
+                                            {t.category}
+                                          </span>
+                                          {accountBadge && (
+                                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-neutral-100 border border-brand-border text-brand-primary">
+                                              {accountBadge}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
                                     </div>
 
-                                    <div className="min-w-0">
-                                      <h4 className="text-sm font-semibold text-brand-primary truncate">
-                                        {t.description || t.category}
-                                      </h4>
-                                      <span className="text-xs text-brand-muted mt-0.5 block">
-                                        {t.category}
+                                    <div className="flex items-center gap-4 shrink-0">
+                                      <span className={`text-sm font-bold ${amountClass}`}>
+                                        {amountPrefix} {formatRupiah(Number(t.amount))}
                                       </span>
+
+                                      <button
+                                        onClick={() => handleDeleteTransaction(t.id)}
+                                        className="p-1.5 rounded-lg text-neutral-400 hover:bg-neutral-100 hover:text-brand-danger transition-colors cursor-pointer"
+                                      >
+                                        <Trash2 size={14} />
+                                      </button>
                                     </div>
                                   </div>
-
-                                  <div className="flex items-center gap-4 shrink-0">
-                                    <span className={`text-sm font-bold
-                                    ${t.type === 'income' ? 'text-brand-success' : 'text-brand-danger'}
-                                  `}>
-                                      {t.type === 'income' ? '+' : '-'} {formatRupiah(Number(t.amount))}
-                                    </span>
-
-                                    <button
-                                      onClick={() => handleDeleteTransaction(t.id)}
-                                      className="p-1.5 rounded-lg text-neutral-400 hover:bg-neutral-100 hover:text-brand-danger transition-colors cursor-pointer"
-                                    >
-                                      <Trash2 size={14} />
-                                    </button>
-                                  </div>
-                                </div>
-                              ))}
+                                )
+                              })}
                             </div>
                           </div>
                         )
@@ -598,55 +703,65 @@ export default function FinancePage() {
         </>
       )}
 
-      {/* --- ADD TRANSACTION MODAL --- */}
-      <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Mencatat Transaksi Baru">
-        <form onSubmit={handleCreateTransaction} className="flex flex-col gap-4 text-left">
-          <Select
-            label="Jenis Transaksi"
-            options={[
-              { value: 'expense', label: 'Pengeluaran (Expense)' },
-              { value: 'income', label: 'Pemasukan (Income)' }
-            ]}
-            value={form.type}
-            onChange={(e) => {
-              const newType = e.target.value
-              setForm({
-                ...form,
-                type: newType,
-                category: newType === 'income' ? 'Gaji' : 'Makanan'
-              })
-            }}
-          />
-          <div className="grid grid-cols-2 gap-4">
+      {/* --- ADD TRANSACTION / TRANSFER MODAL --- */}
+      <TransactionModal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        onSaved={() => {
+          if (user) fetchFinanceData(user.id)
+        }}
+        supabase={supabase}
+        userId={user?.id ?? null}
+        wallets={wallets}
+        schemaReady={walletSchemaReady}
+        defaultAccountId={
+          accountFilter !== 'all' && accountFilter !== 'unassigned'
+            ? accountFilter
+            : undefined
+        }
+      />
+
+      {/* --- OPENING BALANCE MODAL --- */}
+      <Modal
+        isOpen={isOpeningModalOpen}
+        onClose={() => setIsOpeningModalOpen(false)}
+        title="Atur Saldo Awal Akun"
+      >
+        <form onSubmit={handleSaveOpeningBalances} className="flex flex-col gap-4 text-left">
+          <p className="text-xs text-brand-muted bg-neutral-50 border border-brand-border rounded-xl px-3 py-2">
+            Saldo awal digunakan sebagai titik mulai masing-masing dompet dan <strong>tidak</strong> dihitung sebagai pemasukan pada laporan maupun grafik arus kas.
+          </p>
+          {wallets.map((w) => (
             <Input
-              label="Nominal Transaksi (Rp)"
+              key={w.id}
+              label={`Saldo Awal ${w.name} (Rp)`}
               type="number"
-              value={form.amount}
-              onChange={(e) => setForm({ ...form, amount: e.target.value })}
-              placeholder="Contoh: 50000"
+              step="1"
+              value={openingDrafts[w.id] ?? '0'}
+              onChange={(e) =>
+                setOpeningDrafts((prev) => ({ ...prev, [w.id]: e.target.value }))
+              }
               required
             />
-            <Input
-              label="Tanggal"
-              type="date"
-              value={form.date}
-              onChange={(e) => setForm({ ...form, date: e.target.value })}
-              required
-            />
+          ))}
+          {openingError && (
+            <div className="text-xs text-brand-danger bg-red-50 border border-red-100 rounded-xl px-3 py-2">
+              {openingError}
+            </div>
+          )}
+          <div className="flex gap-3 mt-1">
+            <Button
+              type="button"
+              variant="outline"
+              className="flex-1 cursor-pointer"
+              onClick={() => setIsOpeningModalOpen(false)}
+            >
+              Batal
+            </Button>
+            <Button type="submit" disabled={openingSaving} className="flex-1 cursor-pointer">
+              {openingSaving ? 'Menyimpan...' : 'Simpan Saldo Awal'}
+            </Button>
           </div>
-          <Select
-            label="Kategori"
-            options={form.type === 'income' ? txCategories.income : txCategories.expense}
-            value={form.category}
-            onChange={(e) => setForm({ ...form, category: e.target.value })}
-          />
-          <Input
-            label="Deskripsi Transaksi"
-            value={form.description}
-            onChange={(e) => setForm({ ...form, description: e.target.value })}
-            placeholder="Keterangan tambahan"
-          />
-          <Button type="submit" className="w-full mt-2 cursor-pointer">Simpan Catatan</Button>
         </form>
       </Modal>
 
