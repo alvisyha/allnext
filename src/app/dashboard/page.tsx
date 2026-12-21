@@ -23,8 +23,9 @@ import { Modal } from '@/components/ui/Modal'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Button } from '@/components/ui/Button'
-import { format, subDays, startOfDay, endOfDay } from 'date-fns'
+import { format, startOfDay, endOfDay } from 'date-fns'
 import { Card } from '@/components/ui/Card'
+import { fetchAllTransactions, formatRupiah, type Transaction } from '@/lib/finance'
 
 export default function DashboardPage() {
   const router = useRouter()
@@ -33,6 +34,7 @@ export default function DashboardPage() {
   // App states
   const [loading, setLoading] = useState(true)
   const [user, setUser] = useState<any>(null)
+  const [fetchError, setFetchError] = useState<string | null>(null)
 
   // Dashboard indicators
   const [stats, setStats] = useState({
@@ -42,7 +44,7 @@ export default function DashboardPage() {
     eventsToday: 0
   })
 
-  const [chartData, setChartData] = useState<any[]>([])
+  const [transactions, setTransactions] = useState<Transaction[]>([])
 
   // To-do list (active tasks)
   const [activeTasks, setActiveTasks] = useState<any[]>([])
@@ -84,6 +86,7 @@ export default function DashboardPage() {
   const fetchDashboardData = useCallback(async (userId: string) => {
     try {
       setLoading(true)
+      setFetchError(null)
 
       // 1. Fetch active tasks count
       const { count: activeTasksCount } = await supabase
@@ -125,18 +128,13 @@ export default function DashboardPage() {
         .limit(8)
       setActiveTasks(tasksData || [])
 
-      // 4. Fetch net balance (income - expense)
-      const { data: transactions } = await supabase
-        .from('transactions')
-        .select('*')
-        .eq('user_id', userId)
+      // 4. Fetch all historical transactions across PostgREST pages
+      const allTransactions = await fetchAllTransactions(supabase, userId)
+      setTransactions(allTransactions)
 
-      let balance = 0
-      if (transactions) {
-        const totalIncome = transactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-        const totalExpense = transactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-        balance = totalIncome - totalExpense
-      }
+      const totalIncome = allTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
+      const totalExpense = allTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
+      const balance = totalIncome - totalExpense
 
       // 5. Fetch events today
       const startOfToday = startOfDay(new Date()).toISOString()
@@ -155,31 +153,10 @@ export default function DashboardPage() {
         eventsToday: eventsTodayCount || 0
       })
 
-      // 5. Generate 7 Days Cashflow Chart Data
-      const chartPoints = []
-      for (let i = 6; i >= 0; i--) {
-        const d = subDays(new Date(), i)
-        const dateStr = format(d, 'yyyy-MM-dd')
-        const displayStr = format(d, 'dd MMM')
-
-        let dailyIncome = 0
-        let dailyExpense = 0
-        if (transactions) {
-          const dailyTxs = transactions.filter(t => t.date === dateStr)
-          dailyIncome = dailyTxs.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-          dailyExpense = dailyTxs.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-        }
-
-        chartPoints.push({
-          date: displayStr,
-          pemasukan: dailyIncome,
-          pengeluaran: dailyExpense
-        })
-      }
-      setChartData(chartPoints)
-
     } catch (err) {
-      console.error('Error fetching dashboard stats:', err)
+      const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
+      console.warn('Error fetching dashboard stats:', msg || err)
+      setFetchError('Gagal terhubung ke Supabase. Data Anda tetap aman — silakan coba lagi.')
     } finally {
       setLoading(false)
     }
@@ -188,12 +165,20 @@ export default function DashboardPage() {
   // Initial authentication check
   useEffect(() => {
     const checkUser = async () => {
-      const { data: { user } } = await supabase.auth.getUser()
-      if (user) {
-        setUser(user)
-        fetchDashboardData(user.id)
-      } else {
-        router.push('/login')
+      try {
+        const { data: { user }, error } = await supabase.auth.getUser()
+        if (error) throw error
+        if (user) {
+          setUser(user)
+          await fetchDashboardData(user.id)
+        } else {
+          router.push('/login')
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
+        console.warn('Failed to initialize dashboard session:', msg || err)
+        setFetchError('Gagal memeriksa sesi Supabase. Periksa koneksi internet Anda lalu coba lagi.')
+        setLoading(false)
       }
     }
     checkUser()
@@ -326,14 +311,6 @@ export default function DashboardPage() {
     }
   }
 
-  const formatRupiah = (val: number) => {
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      maximumFractionDigits: 0
-    }).format(val)
-  }
-
   if (loading && !user) {
     return (
       <div className="flex-1 min-h-[70vh] flex items-center justify-center">
@@ -355,6 +332,26 @@ export default function DashboardPage() {
           <span>Produktivitas Maksimal</span>
         </div>
       </div>
+
+      {fetchError && (
+        <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left">
+          <p className="text-xs text-brand-danger font-medium">{fetchError}</p>
+          <Button
+            size="sm"
+            variant="outline"
+            className="cursor-pointer border-red-200 text-brand-danger hover:bg-red-100/60 shrink-0 self-start sm:self-auto"
+            onClick={() => {
+              if (user) {
+                fetchDashboardData(user.id)
+              } else {
+                window.location.reload()
+              }
+            }}
+          >
+            Coba Lagi
+          </Button>
+        </div>
+      )}
 
       {loading ? (
         <div className="flex-1 min-h-[50vh] flex items-center justify-center">
@@ -461,7 +458,7 @@ export default function DashboardPage() {
 
           {/* Arus Kas section */}
           <div className="grid grid-cols-1 gap-6">
-            <MiniFinanceChart data={chartData} />
+            <MiniFinanceChart transactions={transactions} />
           </div>
         </>
       )}

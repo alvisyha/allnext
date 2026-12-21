@@ -1,12 +1,25 @@
 'use client'
 
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useMemo } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Card } from '@/components/ui/Card'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Button } from '@/components/ui/Button'
 import { Modal } from '@/components/ui/Modal'
+import { DateRangeFilter } from '@/components/finance/DateRangeFilter'
+import {
+  type DateRange,
+  type DateRangePreset,
+  type Transaction,
+  buildCashflowChartData,
+  fetchAllTransactions,
+  filterTransactionsByRange,
+  formatCompactRupiah,
+  formatRupiah,
+  getDateRangeLabel,
+  resolveDateRange,
+} from '@/lib/finance'
 import {
   Plus,
   Trash2,
@@ -33,19 +46,22 @@ import {
   Cell,
   Legend
 } from 'recharts'
-import { format, subDays } from 'date-fns'
+import { format, parseISO } from 'date-fns'
 
 export default function FinancePage() {
   const supabase = createClient()
   const [user, setUser] = useState<any>(null)
   const [loading, setLoading] = useState(true)
+  const [fetchError, setFetchError] = useState<string | null>(null)
 
   // Data states
-  const [transactions, setTransactions] = useState<any[]>([])
+  const [transactions, setTransactions] = useState<Transaction[]>([])
 
   // Filter states
   const [typeFilter, setTypeFilter] = useState<'all' | 'income' | 'expense'>('all')
   const [categoryFilter, setCategoryFilter] = useState<string>('all')
+  const [rangePreset, setRangePreset] = useState<DateRangePreset>('all')
+  const [customRange, setCustomRange] = useState<DateRange>({ start: '', end: '' })
 
   // Modals
   const [isModalOpen, setIsModalOpen] = useState(false)
@@ -86,17 +102,13 @@ export default function FinancePage() {
   const fetchTransactions = useCallback(async (userId: string) => {
     try {
       setLoading(true)
-      const { data, error } = await supabase
-        .from('transactions')
-        .select('*')
-        .eq('user_id', userId)
-        .order('date', { ascending: false })
-        .order('created_at', { ascending: false })
-
-      if (error) throw error
-      if (data) setTransactions(data)
+      setFetchError(null)
+      const data = await fetchAllTransactions(supabase, userId)
+      setTransactions(data)
     } catch (err) {
-      console.error(err)
+      const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
+      console.warn('Failed to fetch transactions:', msg || err)
+      setFetchError('Gagal terhubung ke Supabase. Data historis Anda tetap aman — silakan coba lagi.')
     } finally {
       setLoading(false)
     }
@@ -104,10 +116,20 @@ export default function FinancePage() {
 
   useEffect(() => {
     const init = async () => {
-      const { data: { user } } = await supabase.auth.getUser()
-      if (user) {
-        setUser(user)
-        fetchTransactions(user.id)
+      try {
+        const { data: { user }, error } = await supabase.auth.getUser()
+        if (error) throw error
+        if (user) {
+          setUser(user)
+          await fetchTransactions(user.id)
+        } else {
+          setLoading(false)
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || ''
+        console.warn('Failed to initialize finance session:', msg || err)
+        setFetchError('Gagal memeriksa sesi Supabase. Periksa koneksi internet Anda lalu coba lagi.')
+        setLoading(false)
       }
     }
     init()
@@ -172,63 +194,64 @@ export default function FinancePage() {
     }
   }
 
-  const formatRupiah = (val: number) => {
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      maximumFractionDigits: 0
-    }).format(val)
-  }
+  // --- DATE RANGE & STATS CALCULATIONS ---
+  const activeRange = useMemo(
+    () => resolveDateRange(rangePreset, customRange),
+    [rangePreset, customRange]
+  )
+  const rangeLabel = useMemo(
+    () => getDateRangeLabel(rangePreset, activeRange),
+    [rangePreset, activeRange]
+  )
+  const rangeTransactions = useMemo(
+    () => filterTransactionsByRange(transactions, activeRange, rangePreset),
+    [transactions, activeRange, rangePreset]
+  )
 
-  // --- STATS CALCULATIONS ---
-  const incomeTotal = transactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-  const expenseTotal = transactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-  const netBalance = incomeTotal - expenseTotal
+  // Net cash balance always reflects ALL historical transactions stored in Supabase
+  const netBalance = useMemo(() => {
+    const allIncome = transactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
+    const allExpense = transactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
+    return allIncome - allExpense
+  }, [transactions])
+
+  // Period income & expense follow the active date range
+  const incomeTotal = useMemo(
+    () => rangeTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0),
+    [rangeTransactions]
+  )
+  const expenseTotal = useMemo(
+    () => rangeTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0),
+    [rangeTransactions]
+  )
 
   // Filtered transactions list
-  const getFilteredTransactions = () => {
-    return transactions.filter(t => {
+  const filteredTransactions = useMemo(() => {
+    return rangeTransactions.filter(t => {
       const isMatch = typeFilter === 'all' || t.type === typeFilter
       const isCatMatch = categoryFilter === 'all' || t.category === categoryFilter
       return isMatch && isCatMatch
     })
-  }
+  }, [rangeTransactions, typeFilter, categoryFilter])
 
   // Category breakdown for Pie Chart
-  const getCategoryBreakdown = () => {
-    const expenses = transactions.filter(t => t.type === 'expense')
+  const categoryBreakdown = useMemo(() => {
     const categoryTotals: { [key: string]: number } = {}
-
-    expenses.forEach(ex => {
-      categoryTotals[ex.category] = (categoryTotals[ex.category] || 0) + Number(ex.amount)
+    rangeTransactions.forEach(tx => {
+      if (tx.type !== 'expense') return
+      categoryTotals[tx.category] = (categoryTotals[tx.category] || 0) + Number(tx.amount)
     })
-
     return Object.keys(categoryTotals).map(catName => ({
       name: catName,
       value: categoryTotals[catName]
     }))
-  }
+  }, [rangeTransactions])
 
-  // 14 Days Cashflow Chart Data generator
-  const getChartData = () => {
-    const points = []
-    for (let i = 13; i >= 0; i--) {
-      const d = subDays(new Date(), i)
-      const dateStr = format(d, 'yyyy-MM-dd')
-      const displayStr = format(d, 'dd MMM')
-
-      const dailyTransactions = transactions.filter(t => t.date === dateStr)
-      const dailyIncome = dailyTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0)
-      const dailyExpense = dailyTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0)
-
-      points.push({
-        date: displayStr,
-        Pemasukan: dailyIncome,
-        Pengeluaran: dailyExpense
-      })
-    }
-    return points
-  }
+  // Cashflow Chart Data (daily / weekly / monthly buckets covering the selected range)
+  const chartData = useMemo(
+    () => buildCashflowChartData(transactions, activeRange, rangePreset),
+    [transactions, activeRange, rangePreset]
+  )
 
   return (
     <div className="flex flex-col gap-6">
@@ -255,12 +278,46 @@ export default function FinancePage() {
         </div>
       </div>
 
+      {fetchError && (
+        <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left">
+          <p className="text-xs text-brand-danger font-medium">{fetchError}</p>
+          <Button
+            size="sm"
+            variant="outline"
+            className="cursor-pointer border-red-200 text-brand-danger hover:bg-red-100/60 shrink-0 self-start sm:self-auto"
+            onClick={() => {
+              if (user) {
+                fetchTransactions(user.id)
+              } else {
+                window.location.reload()
+              }
+            }}
+          >
+            Coba Lagi
+          </Button>
+        </div>
+      )}
+
       {loading ? (
         <div className="min-h-[50vh] flex items-center justify-center">
           <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-brand-primary" />
         </div>
       ) : (
         <>
+          {/* Date Range Filter Bar */}
+          <Card className="p-4 border-brand-border bg-white flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <DateRangeFilter
+              preset={rangePreset}
+              onPresetChange={setRangePreset}
+              customRange={customRange}
+              onCustomRangeChange={setCustomRange}
+            />
+            <span className="text-[11px] text-brand-muted text-left md:text-right shrink-0">
+              Menampilkan <strong className="text-brand-primary">{rangeTransactions.length}</strong> dari{' '}
+              <strong className="text-brand-primary">{transactions.length}</strong> transaksi tersimpan
+            </span>
+          </Card>
+
           {/* Summary Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             {/* Balance Net */}
@@ -268,6 +325,7 @@ export default function FinancePage() {
               <div className="flex flex-col text-left">
                 <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Sisa Saldo Kas</span>
                 <span className="text-2xl font-bold text-brand-primary mt-1">{formatRupiah(netBalance)}</span>
+                <span className="text-[10px] text-brand-muted mt-1">Saldo keseluruhan</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-500">
                 <DollarSign size={18} />
@@ -279,6 +337,7 @@ export default function FinancePage() {
               <div className="flex flex-col text-left">
                 <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Total Pemasukan</span>
                 <span className="text-xl font-bold text-brand-success mt-1">{formatRupiah(incomeTotal)}</span>
+                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel}</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-brand-success">
                 <ArrowDownLeft size={18} />
@@ -290,6 +349,7 @@ export default function FinancePage() {
               <div className="flex flex-col text-left">
                 <span className="text-[10px] uppercase font-bold text-brand-muted tracking-wider">Total Pengeluaran</span>
                 <span className="text-xl font-bold text-brand-danger mt-1">{formatRupiah(expenseTotal)}</span>
+                <span className="text-[10px] text-brand-muted mt-1">{rangeLabel}</span>
               </div>
               <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-100 flex items-center justify-center text-brand-danger">
                 <ArrowUpRight size={18} />
@@ -334,18 +394,22 @@ export default function FinancePage() {
                 </div>
 
                 {/* Table or logs list — grouped by date */}
-                {getFilteredTransactions().length === 0 ? (
+                {filteredTransactions.length === 0 ? (
                   <div className="py-16 flex flex-col items-center justify-center text-center">
                     <span className="text-3xl mb-2">💸</span>
-                    <p className="text-sm text-brand-muted">Belum ada catatan keuangan yang cocok.</p>
+                    <p className="text-sm text-brand-muted">
+                      {rangePreset === 'custom' && !activeRange
+                        ? 'Pilih rentang tanggal yang valid untuk melihat riwayat transaksi.'
+                        : 'Belum ada catatan keuangan yang cocok pada rentang waktu ini.'}
+                    </p>
                   </div>
                 ) : (
                   <div className="flex flex-col overflow-y-auto max-h-[520px]">
                     {(() => {
                       // Group transactions by date
-                      const grouped: { [key: string]: any[] } = {}
-                      getFilteredTransactions().forEach((t) => {
-                        const dateKey = t.date
+                      const grouped: { [key: string]: Transaction[] } = {}
+                      filteredTransactions.forEach((t) => {
+                        const dateKey = t.date.slice(0, 10)
                         if (!grouped[dateKey]) grouped[dateKey] = []
                         grouped[dateKey].push(t)
                       })
@@ -353,8 +417,8 @@ export default function FinancePage() {
 
                       return dateKeys.map((dateKey, groupIdx) => {
                         const dayItems = grouped[dateKey]
-                        const dayIncome = dayItems.filter((t: any) => t.type === 'income').reduce((a: number, c: any) => a + Number(c.amount), 0)
-                        const dayExpense = dayItems.filter((t: any) => t.type === 'expense').reduce((a: number, c: any) => a + Number(c.amount), 0)
+                        const dayIncome = dayItems.filter((t) => t.type === 'income').reduce((a, c) => a + Number(c.amount), 0)
+                        const dayExpense = dayItems.filter((t) => t.type === 'expense').reduce((a, c) => a + Number(c.amount), 0)
                         return (
                           <div key={dateKey}>
                             {/* Date separator */}
@@ -364,7 +428,7 @@ export default function FinancePage() {
                             {/* Date header with daily totals */}
                             <div className="flex items-center gap-2 mb-2 mt-1 flex-wrap">
                               <span className="text-[11px] font-semibold text-brand-muted uppercase tracking-wider">
-                                {format(new Date(dateKey), 'EEEE, dd MMMM yyyy')}
+                                {format(parseISO(dateKey), 'EEEE, dd MMMM yyyy')}
                               </span>
                               <div className="flex-1 h-px bg-brand-border/60" />
                               <div className="flex items-center gap-2">
@@ -435,19 +499,54 @@ export default function FinancePage() {
             <div className="flex flex-col gap-6">
               {/* Cashflow Trends */}
               <Card className="p-6">
-                <h4 className="font-bold text-sm text-brand-primary text-left mb-4">Tren 14 Hari</h4>
-                <div className="h-[180px] w-full">
-                  {getChartData().length === 0 ? (
-                    <div className="h-full flex items-center justify-center text-xs text-brand-muted">Belum ada riwayat casflow</div>
+                <div className="text-left mb-4">
+                  <h4 className="font-bold text-sm text-brand-primary">Tren Arus Kas</h4>
+                  <p className="text-[11px] text-brand-muted mt-0.5">{rangeLabel}</p>
+                </div>
+                <div className="h-[190px] w-full">
+                  {chartData.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-xs text-brand-muted text-center">
+                      {rangePreset === 'custom' && !activeRange
+                        ? 'Pilih rentang tanggal yang valid.'
+                        : 'Belum ada riwayat cashflow.'}
+                    </div>
                   ) : (
                     <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={getChartData()} margin={{ top: 5, right: 5, left: -25, bottom: 0 }}>
+                      <AreaChart data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                        <XAxis dataKey="date" tick={{ fill: '#94a3b8', fontSize: 9 }} axisLine={false} tickLine={false} />
-                        <YAxis tick={{ fill: '#94a3b8', fontSize: 9 }} axisLine={false} tickLine={false} />
-                        <Tooltip />
-                        <Area type="monotone" dataKey="Pemasukan" stroke="#10b981" fill="#10b981" fillOpacity={0.06} strokeWidth={2} />
-                        <Area type="monotone" dataKey="Pengeluaran" stroke="#ef4444" fill="#ef4444" fillOpacity={0.06} strokeWidth={2} />
+                        <XAxis
+                          dataKey="date"
+                          tick={{ fill: '#94a3b8', fontSize: 9 }}
+                          axisLine={false}
+                          tickLine={false}
+                          minTickGap={16}
+                        />
+                        <YAxis
+                          tick={{ fill: '#94a3b8', fontSize: 9 }}
+                          axisLine={false}
+                          tickLine={false}
+                          width={58}
+                          tickFormatter={formatCompactRupiah}
+                        />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: '#ffffff',
+                            borderRadius: '12px',
+                            border: '1px solid #e9ecef',
+                            boxShadow: '0 4px 12px rgba(0,0,0,0.05)',
+                            fontSize: '11px',
+                          }}
+                          labelFormatter={(label, payload) => {
+                            const first = payload?.[0]?.payload as { rangeLabel?: string } | undefined
+                            return first?.rangeLabel ?? String(label ?? '')
+                          }}
+                          formatter={(val, name) => [
+                            formatRupiah(Number(val ?? 0)),
+                            name === 'pemasukan' ? 'Pemasukan' : 'Pengeluaran',
+                          ]}
+                        />
+                        <Area type="monotone" dataKey="pemasukan" stroke="#10b981" fill="#10b981" fillOpacity={0.06} strokeWidth={2} />
+                        <Area type="monotone" dataKey="pengeluaran" stroke="#ef4444" fill="#ef4444" fillOpacity={0.06} strokeWidth={2} />
                       </AreaChart>
                     </ResponsiveContainer>
                   )}
@@ -456,19 +555,26 @@ export default function FinancePage() {
 
               {/* Pie breakdown of categories */}
               <Card className="p-6 flex flex-col justify-between">
-                <h4 className="font-bold text-sm text-brand-primary text-left mb-4 flex items-center gap-1.5">
-                  <PieIcon size={16} className="text-brand-secondary" />
-                  Alokasi Pengeluaran
-                </h4>
+                <div className="text-left mb-4">
+                  <h4 className="font-bold text-sm text-brand-primary flex items-center gap-1.5">
+                    <PieIcon size={16} className="text-brand-secondary" />
+                    Alokasi Pengeluaran
+                  </h4>
+                  <p className="text-[11px] text-brand-muted mt-0.5">{rangeLabel}</p>
+                </div>
 
                 <div className="h-[200px] w-full flex items-center justify-center">
-                  {getCategoryBreakdown().length === 0 ? (
-                    <div className="text-xs text-brand-muted align-center">Belum ada data pengeluaran terdaftar.</div>
+                  {categoryBreakdown.length === 0 ? (
+                    <div className="text-xs text-brand-muted text-center">
+                      {rangePreset === 'custom' && !activeRange
+                        ? 'Pilih rentang tanggal yang valid.'
+                        : 'Belum ada data pengeluaran pada rentang ini.'}
+                    </div>
                   ) : (
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
                         <Pie
-                          data={getCategoryBreakdown()}
+                          data={categoryBreakdown}
                           cx="50%"
                           cy="50%"
                           labelLine={false}
@@ -476,11 +582,11 @@ export default function FinancePage() {
                           fill="#8884d8"
                           dataKey="value"
                         >
-                          {getCategoryBreakdown().map((entry, index) => (
+                          {categoryBreakdown.map((entry, index) => (
                             <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
                           ))}
                         </Pie>
-                        <Tooltip formatter={(value: any) => formatRupiah(Number(value || 0))} />
+                        <Tooltip formatter={(value) => formatRupiah(Number(value ?? 0))} />
                         <Legend wrapperStyle={{ fontSize: '10px' }} />
                       </PieChart>
                     </ResponsiveContainer>
